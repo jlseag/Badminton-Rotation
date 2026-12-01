@@ -13,11 +13,14 @@
 
 function makeServer(){
   var db = null;                 // { data, rev } — one host, which is all a test needs
-  var log = { pushes:0, rejects:0, pulls:0 };
+  var sess = null;               // { data, rev, sid } — the night
+  var log = { pushes:0, rejects:0, pulls:0, spushes:0, srejects:0 };
   return {
     db: function(){ return db },
+    sess: function(){ return sess },
     log: log,
-    reset: function(){ db = null; log.pushes = 0; log.rejects = 0; log.pulls = 0 },
+    reset: function(){ db = null; sess = null; log.pushes = 0; log.rejects = 0;
+                       log.pulls = 0; log.spushes = 0; log.srejects = 0 },
     seed: function(doc, rev){ db = { data: doc, rev: rev || 1 } },
 
     fail: false,                   // set true to simulate no signal
@@ -44,6 +47,32 @@ function makeServer(){
         log.pushes++;
         return ok([{ ok: true, rev: db.rev, data: db.data }]);
       }
+      if (path.indexOf('/rest/v1/host_sessions') === 0)
+        return ok(sess ? [{ data: sess.data, rev: sess.rev,
+                            session_id: sess.sid,
+                            updated_at: new Date().toISOString() }] : []);
+
+      if (path.indexOf('/rest/v1/rpc/session_push') === 0){
+        var out = function(okFlag){
+          return ok([{ ok: okFlag, rev: sess.rev, data: sess.data,
+                       session_id: sess.sid,
+                       updated_at: new Date().toISOString() }]);
+        };
+        if (!sess){
+          sess = { data: body.p_data, rev: 1, sid: body.p_session || null };
+          log.spushes++; return out(true);
+        }
+        // A different night wins outright, whatever the revision says.
+        if (body.p_session && sess.sid !== body.p_session){
+          sess = { data: body.p_data, rev: 1, sid: body.p_session };
+          log.spushes++; return out(true);
+        }
+        if (sess.rev !== body.p_base){ log.srejects++; return out(false); }
+        sess = { data: body.p_data, rev: sess.rev + 1,
+                 sid: body.p_session || sess.sid };
+        log.spushes++; return out(true);
+      }
+
       // device heartbeat and anything else the gate does on the way past
       if (path.indexOf('/rest/v1/rpc/device_touch') === 0)
         return ok([{ revoked:false, booted:false, device_id:'d', merged:false }]);
@@ -68,6 +97,9 @@ function makeDevice(server, name){
   gate = gate.replace(/\}\)\(\);\s*$/,
     ';window.__sync = { pull: rosterPull, push: rosterPush, merge: mergeRoster,' +
     ' doc: rosterDoc, state: syncRead, changed: window.mabyoRosterChanged,' +
+    ' spull: sessionPull, spush: sessionPush, sdoc: sessionDoc,' +
+    ' sstate: sessRead, schanged: window.mabyoSessionChanged,' +
+    ' status: window.mabyoSyncStatus,' +
     ' signIn: function(id){ A = { id:id, email:id+"@test", access_token:"t" };' +
     '   write("badminton_auth_v1", A); gate.hidden = true; }, signOut: signOut };\n})();');
 

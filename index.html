@@ -567,7 +567,7 @@ html.gated body{padding-bottom:0}
    BADMINTON ROTATION & POINTS — engine + UI (offline, localStorage)
    ========================================================================= */
 const LS='badminton_rotation_v1';
-const BUILD='v84';   // bump together with V in sw.js
+const BUILD='v85';   // bump together with V in sw.js
 /* The live site, and nothing else. A preview branch, a local server and a
    file:// copy are all "not live" and say so in the header. Hard-coded
    rather than configured: a flag you can set wrongly is worse than none.
@@ -616,6 +616,11 @@ const uid=()=>'p'+(Date.now().toString(36))+(_uidN++).toString(36)+Math.random()
 /* ---------------- state ---------------- */
 function defState(){return{
   v:1, started:false, ended:false, queueOpen:false,
+  /* Which night this is. New session mints a new one, and that is how the
+     server distinguishes a host deliberately starting over from a device
+     that has simply not caught up -- without it, a dead phone holding last
+     week at a higher revision would win an argument it should lose. */
+  sid:'',
   players:[],                 // {id,name,tier,away,qg,lastPlayed} — array order IS the
                               // skill ranking, and the only thing that sets level
   /* The ROSTER is every name this host has ever entered, in one order, each
@@ -656,7 +661,8 @@ function save(){try{localStorage.setItem(LS,JSON.stringify(S))}catch(e){}
      layer never has to be wired into each of the dozen places the roster
      is edited. It compares a signature and does nothing when nothing that
      syncs has changed, which is most calls. */
-  if(typeof window.mabyoRosterChanged === 'function') window.mabyoRosterChanged();}
+  if(typeof window.mabyoRosterChanged === 'function') window.mabyoRosterChanged();
+  if(typeof window.mabyoSessionChanged === 'function') window.mabyoSessionChanged();}
 function load(){
   try{const r=localStorage.getItem(LS);
     const o=r?JSON.parse(r):null; if(o&&o.v===1){S=Object.assign(defState(),o);
@@ -1031,8 +1037,14 @@ function render(){
      matches by courts read as "0 rounds played" after two real games, which
      looks like nothing has happened. Count the matches. */
   const done = `${(S.matches||[]).length} match${(S.matches||[]).length===1?'':'es'}`;
+  /* The save state belongs HERE, next to the players and the courts, and
+     not in a badge of its own. A host glancing at this line before their
+     battery dies needs one fact: is tonight somewhere other than this
+     phone? Anything louder would be noise on the other 99 glances. */
+  const sync = typeof window.mabyoSyncStatus === 'function' ? window.mabyoSyncStatus() : '';
   $('#hSub').textContent =
-      `${present().length} player${present().length===1?'':'s'} · ${activeCourts()||'no'} court${activeCourts()===1?'':'s'} · ${done}`;
+      `${present().length} player${present().length===1?'':'s'} · ${activeCourts()||'no'} court${activeCourts()===1?'':'s'} · ${done}`
+      + (sync ? ' · ' + sync : '');
   /* The build, on every screen. Hosts send screenshots when something looks
      wrong, and the first thing worth knowing is whether they are on the
      version the fix went into.
@@ -2309,6 +2321,13 @@ function setSetting(k,v){
 /* Wipe every trace of a session's play, leaving the roster and settings
    alone. The queue counters live on the players themselves, so they reset
    here too. */
+/* Random, not a timestamp: two devices starting a night in the same second
+   must not collide, and nothing here depends on the order of nights. */
+function newSid(){
+  try{ return crypto.randomUUID() }
+  catch(_){ return 'n' + Date.now().toString(36) + Math.random().toString(36).slice(2,10) }
+}
+
 function clearResults(){
   S.courts=[]; S.matches=[]; S.recentQuads={};
   S.players.forEach(p=>{ p.qg=0; p.lastPlayed=0; });
@@ -2317,12 +2336,14 @@ function clearResults(){
 function startSession(){
   if(!S.players.length)return;
   clearResults();
+  S.sid=newSid();
   S.started=true;S.ended=false;tab='game';
   render();toast('Session started — good luck!');
 }
 function newSession(){
   ask('Players and their skill order are kept — every result, the leaderboard and the history are cleared.','Start a new session',()=>{
     clearResults();
+    S.sid=newSid();
     S.started=false;S.ended=false;tab='game';window.scrollTo(0,0);render();
     toast('New session — the scoreboard is empty')});
 }
@@ -3633,8 +3654,151 @@ if('serviceWorker' in navigator && location.protocol.startsWith('http')){
      roster. Pull when the app opens, and whenever it comes back to the
      foreground -- which on a phone is what "opening it" actually means. */
   document.addEventListener('visibilitychange', () => {
-    if(!document.hidden && A && gate.hidden) rosterPull();
+    if(!document.hidden && A && gate.hidden){ rosterPull(); sessionPull(); }
   });
+
+
+  /* ── session sync ──────────────────────────────────────────────────
+     The roster answers WHO plays. This answers what is happening tonight,
+     so a host whose phone dies can open another device, sign in, and carry
+     on from the last confirmed round.
+
+     Deliberately not built like the roster. A roster is a SET, so two
+     devices that each added a name merge by union and nothing is lost. A
+     session is one ARRANGEMENT -- put Budi on court 1 here and court 2
+     there and no union exists, somebody has to lose. There is no merge,
+     and none is needed: the device cap allows one live device, and the
+     other is on a locked screen unable to push. One writer by
+     construction, not by agreement.
+
+     So a rejected push means something different here. For the roster it
+     means "merge and retry". Here it means "this night was continued
+     somewhere else" -- the dead phone, charged and opened later, still
+     holding taps that never left it. It takes the server's version and
+     SAYS SO, because silently dropping an hour of somebody's evening and
+     silently overwriting it are both worse than telling them. */
+  const SESS_LS = 'badminton_session_sync_v1';   // { rev, sig, sid, at }
+
+  /* Everything except the roster, which travels on its own. Built in a
+     fixed key order so the signature cannot change just because the app
+     assigned something in a different order. */
+  const sessionDoc = () => ({
+    v: 1,
+    sid:         S.sid || '',
+    started:     !!S.started,
+    ended:       !!S.ended,
+    queueOpen:   !!S.queueOpen,
+    players:     S.players     || [],
+    courts:      S.courts      || [],
+    matches:     S.matches     || [],
+    recentQuads: S.recentQuads || {},
+    settings:    S.settings    || {}
+  });
+  const sessSig  = d => JSON.stringify(d);
+  const sessRead = () => read(SESS_LS) || { rev: 0, sig: '', sid: '', at: 0 };
+  let sessTimer = null, sessPushing = false, sessApplying = false;
+
+  function applySession(doc){
+    if(!doc || typeof doc !== 'object') return;
+    S.sid         = doc.sid || '';
+    S.started     = !!doc.started;
+    S.ended       = !!doc.ended;
+    S.queueOpen   = !!doc.queueOpen;
+    S.players     = Array.isArray(doc.players) ? doc.players : [];
+    S.courts      = Array.isArray(doc.courts)  ? doc.courts  : [];
+    S.matches     = Array.isArray(doc.matches) ? doc.matches : [];
+    S.recentQuads = doc.recentQuads && typeof doc.recentQuads === 'object'
+                      ? doc.recentQuads : {};
+    if(doc.settings && typeof doc.settings === 'object')
+      S.settings = Object.assign(S.settings || {}, doc.settings);
+    /* A court mid-game is state like any other, but the panel showing a
+       result just entered is a transient reading of what happened on THIS
+       device. It does not belong to the night and must not survive a
+       handover, or the new device opens on somebody else's moment. */
+    try{ savedPanel = {}; }catch(_){}
+    try{ sel = null; }catch(_){}
+    sessApplying = true;
+    try{ save(); if(typeof render === 'function') render(); }
+    finally{ sessApplying = false; }
+  }
+
+  async function sessionPull(){
+    if(!A || !IS_LIVE) return;
+    try{
+      const r = await sbFetch('/rest/v1/host_sessions?select=data,rev,session_id,updated_at&host_id=eq.' + A.id);
+      if(!r.ok) return;
+      const row = ((await r.json().catch(() => null)) || [])[0];
+      if(!row){
+        /* Nothing up there yet. Seed it, but only with a night that exists:
+           an untouched install must not plant an empty document that a real
+           device then has to argue with. */
+        if(S.started || (S.matches || []).length || (S.players || []).length)
+          await sessionPush(true);
+        return;
+      }
+      const st = sessRead();
+      if(row.rev === st.rev && (row.session_id || '') === (st.sid || '')) return;
+      applySession(row.data);
+      write(SESS_LS, { rev: row.rev, sid: row.session_id || '',
+                       sig: sessSig(sessionDoc()),
+                       at: Date.parse(row.updated_at) || Date.now() });
+    }catch(_){ }
+  }
+
+  async function sessionPush(force){
+    if(!A || !IS_LIVE || sessPushing) return;
+    if(S.started && !S.sid) S.sid = newSid();          // a night from before ids
+    const doc = sessionDoc(), sig = sessSig(doc), st = sessRead();
+    if(!force && sig === st.sig) return;
+    sessPushing = true;
+    try{
+      const r = await sbFetch('/rest/v1/rpc/session_push', { method:'POST',
+        body: JSON.stringify({ p_data: doc, p_base: st.rev,
+                               p_session: doc.sid || null, p_device: deviceKey() }) });
+      if(r.ok){
+        const back = ((await r.json().catch(() => null)) || [])[0];
+        if(back && back.ok){
+          write(SESS_LS, { rev: back.rev, sid: back.session_id || '', sig,
+                           at: Date.parse(back.updated_at) || Date.now() });
+        }else if(back){
+          /* Refused: the night moved on without this device. Take what the
+             server has -- that is the night that was actually played -- and
+             tell the host what became of the taps that never left here. No
+             dialog: a host does not arbitrate a merge mid-evening, and by
+             now they know perfectly well that they switched. */
+          applySession(back.data);
+          write(SESS_LS, { rev: back.rev, sid: back.session_id || '',
+                           sig: sessSig(sessionDoc()),
+                           at: Date.parse(back.updated_at) || Date.now() });
+          if(typeof toast === 'function')
+            toast('This night was continued on another device — that version is shown here');
+        }
+      }
+    }catch(_){ /* no signal: the local copy stands, the next try sends it */ }
+    sessPushing = false;
+  }
+
+  window.mabyoSessionChanged = function(){
+    if(!A || !IS_LIVE || sessApplying) return;
+    if(sessSig(sessionDoc()) === sessRead().sig) return;
+    clearTimeout(sessTimer);
+    sessTimer = setTimeout(() => sessionPush(false), 1500);
+  };
+
+  /* One fact for the status line: is tonight anywhere other than this
+     phone? Said plainly, including when the answer is no. */
+  window.mabyoSyncStatus = function(){
+    if(!A || !IS_LIVE) return '';
+    const st = sessRead();
+    if(!st.at) return 'not saved yet';
+    if(sessSig(sessionDoc()) === st.sig) return 'saved';
+    const mins = Math.floor((Date.now() - st.at) / 60000);
+    if(mins < 1)  return 'saving…';
+    if(mins < 60) return 'not saved for ' + mins + 'm';
+    const d = new Date(st.at);
+    return 'not saved since ' + String(d.getHours()).padStart(2,'0')
+           + ':' + String(d.getMinutes()).padStart(2,'0');
+  };
 
   /* ── background bookkeeping (never blocks the UI) ──────────────────── */
   let freshSignIn = false;   // set by a completed sign-in, read once by boot()
@@ -3726,7 +3890,9 @@ if('serviceWorker' in navigator && location.protocol.startsWith('http')){
     /* Never a reclaim: by now boot() has done it if a sign-in earned it.
        A bare reload must not take the slot back, or the cap means nothing. */
     touch(false);
-    rosterPull();
+    /* Roster first: the session references players by id, so the names are
+       already in place when the night lands. */
+    rosterPull().then(sessionPull);
   }
 
   /* The organiser removed this device. The session is already dead server
@@ -3765,7 +3931,7 @@ if('serviceWorker' in navigator && location.protocol.startsWith('http')){
     /* The agreed revision belongs to the account that just left. Keeping it
        would let the next account signed in here push this roster over its own
        on a base revision it never saw. */
-    drop(AUTH_LS); drop('badminton_ent_v1'); drop(SYNC_LS);
+    drop(AUTH_LS); drop('badminton_ent_v1'); drop(SYNC_LS); drop(SESS_LS);
     showSignIn('');
   }
 
