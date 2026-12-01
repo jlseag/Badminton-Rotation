@@ -88,8 +88,14 @@ function makeServer(){
   }
 }
 
-/* One simulated device: its own localStorage, its own copy of the app. */
-function makeDevice(server, name){
+/* One simulated device: its own localStorage, its own copy of the app.
+
+   Pass `keep` -- another device's .store -- to RESTART on storage that
+   already exists. That is the only honest way to test a reload: a fresh
+   app instance re-reading what the last one left behind. Reusing the same
+   instance proves nothing about anything held only in memory, which is
+   precisely the class of bug a reload exposes. */
+function makeDevice(server, name, keep){
   var app = readFile('dev/_app.js'), gate = readFile('dev/_gate.js');
 
   // Reach inside the gate's IIFE. Appending to the body is the only way in:
@@ -120,7 +126,7 @@ function makeDevice(server, name){
     addEventListener:function(){}, removeEventListener:function(){},
     createTextNode:function(){return mkEl()}, hidden:false, title:'', readyState:'complete' };
 
-  var store = {};
+  var store = keep || {};
   var ls = { getItem:function(k){return k in store?store[k]:null},
              setItem:function(k,v){store[k]=String(v)},
              removeItem:function(k){delete store[k]}, clear:function(){store={}} };
@@ -136,7 +142,13 @@ function makeDevice(server, name){
     setTimeout:function(f){ if(typeof f==='function') f(); return 0 },
     clearTimeout:function(){}, setInterval:function(){return 0},
     clearInterval:function(){}, requestAnimationFrame:function(){return 0},
-    crypto:{randomUUID:function(){return 'dev-'+name}},
+    /* A real randomUUID() returns something NEW every call. Returning a
+       constant made every generated id identical, which quietly disabled
+       any test about id handling -- a night minting a fresh id on each
+       reload looked exactly like one keeping the same id. The counter
+       keeps the values readable while making them distinct. */
+    crypto:{randomUUID:(function(){ var n = 0;
+      return function(){ return 'dev-' + name + '-' + (++n) }; })()},
     fetch:function(url, opts){ return server.handle(String(url).replace(/^https?:\/\/[^/]+/,''), opts) },
     innerWidth:390, innerHeight:844, scrollTo:function(){} };
   win.window = win;
@@ -162,6 +174,7 @@ function makeDevice(server, name){
      storage -- null, on a fresh device. Let it land BEFORE the test signs in,
      or it lands afterwards and quietly signs the test out again. */
   settle();
+  api.store = store;        // hand it to makeDevice(..., store) to "reload"
   return api;
 }
 

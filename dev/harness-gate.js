@@ -172,7 +172,13 @@ function makeGateDevice(server, key, host){
     setTimeout:function(f){ if(typeof f==='function') f(); return 0 },
     clearTimeout:function(){}, setInterval:function(){return 0},
     clearInterval:function(){}, requestAnimationFrame:function(){return 0},
-    crypto:{randomUUID:function(){return 'dev-'+key}},
+    /* A real randomUUID() returns something NEW every call. Returning a
+       constant made every generated id identical, which quietly disabled
+       any test about id handling -- a night minting a fresh id on each
+       reload looked exactly like one keeping the same id. The counter
+       keeps the values readable while making them distinct. */
+    crypto:{randomUUID:(function(){ var n = 0;
+      return function(){ return 'dev-' + key + '-' + (++n) }; })()},
     fetch:function(url, opts){
       return server.handle(String(url).replace(/^https?:\/\/[^/]+/,''), opts) },
     innerWidth:390, innerHeight:844, scrollTo:function(){} };

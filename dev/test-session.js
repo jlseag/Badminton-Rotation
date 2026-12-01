@@ -138,5 +138,48 @@ owner.save(); settle();
 owner.save(); settle();
 ok('no push for an unchanged night', server.log.spushes === sp, server.log.spushes);
 
+/* ── 9. a night that predates session ids ────────────────────────────
+   Every host already running a night has no sid, so this is not an edge
+   case, it is the whole installed base on upgrade day. The id has to be
+   minted AND written: minted in memory only, each reload makes a new one,
+   the signature never settles, and -- the part that matters -- the server
+   reads every reload as a brand new night, resets the revision and
+   replaces the document. That is the dead-phone guard switched off. */
+print('\n9. A night from before session ids');
+server.reset();
+var legacy = makeDevice(server, 'legacy');
+legacy.sync.signIn('host-1');
+legacy.S.players = ['Budi','Sari','Adi','Tono'].map(function(n,i){
+  return { id:'p'+i, name:n, tier:'int', away:false, qg:0, lastPlayed:0 }; });
+legacy.S.started = true;
+legacy.S.sid = '';                      // as it would load from storage
+legacy.S.courts = [{ a:['p0','p1'], b:['p2','p3'], game:1 }];
+legacy.S.matches = [{ at:1, court:0, a:['p0','p1'], b:['p2','p3'],
+                      winner:'a', winScore:21, loseScore:14 }];
+legacy.save(); settle();
+
+var mintedSid = legacy.S.sid;
+ok('an id was minted', !!mintedSid, mintedSid);
+ok('and WRITTEN to storage, not just held in memory',
+   (JSON.parse(legacy.ls.getItem('badminton_rotation_v1') || '{}').sid || '') === mintedSid,
+   JSON.parse(legacy.ls.getItem('badminton_rotation_v1') || '{}').sid);
+ok('the night reached the server', srvMatches(server) === 1, srvMatches(server));
+ok('the status settled instead of sticking',
+   legacy.sync.status() === 'saved', legacy.sync.status());
+
+/* A REAL reload: a fresh app instance on the storage the last one left.
+   Same instance would keep S.sid in memory and prove nothing. */
+var revBefore = server.sess().rev, sidBefore = server.sess().sid;
+var reloaded = makeDevice(server, 'legacy', legacy.store);
+reloaded.sync.signIn('host-1');
+reloaded.sync.spush(false); settle();
+ok('the reload kept the same id', reloaded.S.sid === mintedSid,
+   reloaded.S.sid + ' vs ' + mintedSid);
+ok('the server still sees ONE night', server.sess().sid === sidBefore,
+   server.sess().sid + ' vs ' + sidBefore);
+ok('and the revision was not reset to 1',
+   server.sess().rev === revBefore, server.sess().rev + ' vs ' + revBefore);
+ok('the night itself is intact', srvMatches(server) === 1, srvMatches(server));
+
 print('\n' + pass + ' passed' + (fail ? ', ' + fail + ' FAILED' : ''));
 if (fail) quit(1);

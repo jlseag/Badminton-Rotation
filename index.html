@@ -567,7 +567,7 @@ html.gated body{padding-bottom:0}
    BADMINTON ROTATION & POINTS — engine + UI (offline, localStorage)
    ========================================================================= */
 const LS='badminton_rotation_v1';
-const BUILD='v85';   // bump together with V in sw.js
+const BUILD='v86';   // bump together with V in sw.js
 /* The live site, and nothing else. A preview branch, a local server and a
    file:// copy are all "not live" and say so in the header. Hard-coded
    rather than configured: a flag you can set wrongly is worse than none.
@@ -3747,7 +3747,20 @@ if('serviceWorker' in navigator && location.protocol.startsWith('http')){
 
   async function sessionPush(force){
     if(!A || !IS_LIVE || sessPushing) return;
-    if(S.started && !S.sid) S.sid = newSid();          // a night from before ids
+    /* A night that predates session ids needs one, and it must be WRITTEN.
+       Minting it in memory only meant every reload minted a different one:
+       the signature never matched what was stored, so the status line said
+       "saving..." for ever -- and much worse, the server saw each reload as
+       a brand new night, reset the revision and replaced the document. That
+       is the dead-phone guard disabled, since a reload on the dead phone
+       would then have overwritten the night played on the laptop.
+
+       sessApplying keeps save() from scheduling a push we are already in. */
+    if(S.started && !S.sid){
+      S.sid = newSid();
+      sessApplying = true;
+      try{ save(); } finally { sessApplying = false; }
+    }
     const doc = sessionDoc(), sig = sessSig(doc), st = sessRead();
     if(!force && sig === st.sig) return;
     sessPushing = true;
